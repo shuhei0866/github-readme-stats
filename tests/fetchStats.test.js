@@ -118,26 +118,28 @@ const error = {
 
 const mock = new MockAdapter(axios);
 
+const graphqlResponseFor = (cfg) => {
+  const req = JSON.parse(cfg.data);
+
+  if (req.query.includes("repositoriesContributedTo")) {
+    return [200, data_contributed_to];
+  }
+  if (req.query.includes("totalCommitContributions")) {
+    if (
+      req.variables &&
+      req.variables.startTime &&
+      req.variables.startTime.startsWith("2003")
+    ) {
+      return [200, data_year2003];
+    }
+    return [200, data_stats];
+  }
+  return [200, req.variables.after ? data_repo : data_repo_page1];
+};
+
 beforeEach(() => {
   process.env.FETCH_MULTI_PAGE_STARS = "false"; // Set to `false` to fetch only one page of stars.
-  mock.onPost("https://api.github.com/graphql").reply((cfg) => {
-    let req = JSON.parse(cfg.data);
-
-    if (req.query.includes("repositoriesContributedTo")) {
-      return [200, data_contributed_to];
-    }
-    if (req.query.includes("totalCommitContributions")) {
-      if (
-        req.variables &&
-        req.variables.startTime &&
-        req.variables.startTime.startsWith("2003")
-      ) {
-        return [200, data_year2003];
-      }
-      return [200, data_stats];
-    }
-    return [200, req.variables.after ? data_repo : data_repo_page1];
-  });
+  mock.onPost("https://api.github.com/graphql").reply(graphqlResponseFor);
 });
 
 afterEach(() => {
@@ -145,6 +147,29 @@ afterEach(() => {
 });
 
 describe("Test fetchStats", () => {
+  it("should start independent stats requests concurrently", async () => {
+    mock.reset();
+    let requestCount = 0;
+    let releaseRequests;
+    const requestsBlocked = new Promise((resolve) => {
+      releaseRequests = resolve;
+    });
+
+    mock.onPost("https://api.github.com/graphql").reply(async (cfg) => {
+      requestCount += 1;
+      await requestsBlocked;
+      return graphqlResponseFor(cfg);
+    });
+
+    const statsPromise = fetchStats("anuraghazra");
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    const requestsStartedBeforeRelease = requestCount;
+    releaseRequests();
+    await statsPromise;
+
+    expect(requestsStartedBeforeRelease).toBe(3);
+  });
+
   it("should fetch correct stats", async () => {
     let stats = await fetchStats("anuraghazra");
     const rank = calculateRank({
