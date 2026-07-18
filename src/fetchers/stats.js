@@ -162,30 +162,37 @@ const statsFetcher = async ({
   includeDiscussionsAnswers,
   startTime,
 }) => {
-  const stats = await retryer(fetcher, {
-    login: username,
-    includeMergedPullRequests,
-    includeDiscussions,
-    includeDiscussionsAnswers,
-    startTime,
-  });
+  const [stats, initialReposRes, contributedToRes] = await Promise.all([
+    retryer(fetcher, {
+      login: username,
+      includeMergedPullRequests,
+      includeDiscussions,
+      includeDiscussionsAnswers,
+      startTime,
+    }),
+    retryer(reposFetcher, {
+      login: username,
+      first: 100,
+      after: null,
+    }),
+    retryer(contributedToFetcher, {
+      login: username,
+    }),
+  ]);
   if (stats.data.errors) {
     return stats;
+  }
+  if (initialReposRes.data.errors) {
+    return initialReposRes;
+  }
+  if (contributedToRes.data.errors) {
+    return contributedToRes;
   }
 
   let repositories = null;
   let hasNextPage = true;
-  let endCursor = null;
+  let res = initialReposRes;
   while (hasNextPage) {
-    const res = await retryer(reposFetcher, {
-      login: username,
-      first: 100,
-      after: endCursor,
-    });
-    if (res.data.errors) {
-      return res;
-    }
-
     // Store repositories data.
     const repoPage = res.data.data.user.repositories;
     const repoNodes = repoPage.nodes;
@@ -203,16 +210,19 @@ const statsFetcher = async ({
       process.env.FETCH_MULTI_PAGE_STARS === "true" &&
       repoNodes.length === repoNodesWithStars.length &&
       repoPage.pageInfo.hasNextPage;
-    endCursor = repoPage.pageInfo.endCursor;
+    if (hasNextPage) {
+      res = await retryer(reposFetcher, {
+        login: username,
+        first: 100,
+        after: repoPage.pageInfo.endCursor,
+      });
+      if (res.data.errors) {
+        return res;
+      }
+    }
   }
   stats.data.data.user.repositories = repositories;
 
-  const contributedToRes = await retryer(contributedToFetcher, {
-    login: username,
-  });
-  if (contributedToRes.data.errors) {
-    return contributedToRes;
-  }
   stats.data.data.user.repositoriesContributedTo =
     contributedToRes.data.data.user.repositoriesContributedTo;
 
