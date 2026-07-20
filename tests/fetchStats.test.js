@@ -116,6 +116,28 @@ const error = {
   ],
 };
 
+const contributed_to_resource_limit_error = {
+  errors: [
+    {
+      type: "RESOURCE_LIMITS_EXCEEDED",
+      path: ["user", "repositoriesContributedTo"],
+      locations: [],
+      message: "Resource limits for this query exceeded.",
+    },
+  ],
+};
+
+const contributed_to_graphql_error = {
+  errors: [
+    {
+      type: "FORBIDDEN",
+      path: ["user", "repositoriesContributedTo"],
+      locations: [],
+      message: "Could not fetch contributed repositories.",
+    },
+  ],
+};
+
 const mock = new MockAdapter(axios);
 
 const graphqlResponseFor = (cfg) => {
@@ -132,6 +154,12 @@ const graphqlResponseFor = (cfg) => {
     ) {
       return [200, data_year2003];
     }
+    return [200, data_stats];
+  }
+  if (
+    req.query.includes("totalPullRequestReviewContributions") ||
+    req.query.includes("pullRequests")
+  ) {
     return [200, data_stats];
   }
   return [200, req.variables.after ? data_repo : data_repo_page1];
@@ -167,7 +195,46 @@ describe("Test fetchStats", () => {
     releaseRequests();
     await statsPromise;
 
-    expect(requestsStartedBeforeRelease).toBe(3);
+    expect(requestsStartedBeforeRelease).toBe(5);
+  });
+
+  it("should isolate resource-intensive fields into independent queries", async () => {
+    await fetchStats("anuraghazra");
+
+    const requests = mock.history.post.map(({ data }) => JSON.parse(data));
+    expect(requests).toHaveLength(5);
+
+    const countsQuery = requests.find(({ query }) =>
+      query.includes("pullRequests"),
+    ).query;
+    const commitsQuery = requests.find(({ query }) =>
+      query.includes("totalCommitContributions"),
+    ).query;
+    const reviewsQuery = requests.find(({ query }) =>
+      query.includes("totalPullRequestReviewContributions"),
+    ).query;
+    const reposQuery = requests.find(({ query }) =>
+      query.includes("repositories(first:"),
+    ).query;
+    const contributedToQuery = requests.find(({ query }) =>
+      query.includes("repositoriesContributedTo"),
+    ).query;
+
+    expect(countsQuery).not.toMatch(
+      /totalCommitContributions|totalPullRequestReviewContributions|repositories\(first:|repositoriesContributedTo/,
+    );
+    expect(commitsQuery).not.toMatch(
+      /totalPullRequestReviewContributions|pullRequests|repositories\(first:|repositoriesContributedTo/,
+    );
+    expect(reviewsQuery).not.toMatch(
+      /totalCommitContributions|pullRequests|repositories\(first:|repositoriesContributedTo/,
+    );
+    expect(reposQuery).not.toMatch(
+      /totalCommitContributions|totalPullRequestReviewContributions|pullRequests|repositoriesContributedTo/,
+    );
+    expect(contributedToQuery).not.toMatch(
+      /totalCommitContributions|totalPullRequestReviewContributions|pullRequests|repositories\(first:/,
+    );
   });
 
   it("should fetch correct stats", async () => {
@@ -201,13 +268,13 @@ describe("Test fetchStats", () => {
 
   it("should stop fetching when there are repos with zero stars", async () => {
     mock.reset();
-    mock
-      .onPost("https://api.github.com/graphql")
-      .replyOnce(200, data_stats)
-      .onPost("https://api.github.com/graphql")
-      .replyOnce(200, data_repo_zero_stars)
-      .onPost("https://api.github.com/graphql")
-      .replyOnce(200, data_contributed_to);
+    mock.onPost("https://api.github.com/graphql").reply((cfg) => {
+      const req = JSON.parse(cfg.data);
+      if (req.query.includes("repositories(first:") && !req.variables.after) {
+        return [200, data_repo_zero_stars];
+      }
+      return graphqlResponseFor(cfg);
+    });
 
     let stats = await fetchStats("anuraghazra");
     const rank = calculateRank({
@@ -243,6 +310,34 @@ describe("Test fetchStats", () => {
 
     await expect(fetchStats("anuraghazra")).rejects.toThrow(
       "Could not resolve to a User with the login of 'noname'.",
+    );
+  });
+
+  it("should tolerate resource limit errors from repositoriesContributedTo", async () => {
+    mock.reset();
+    mock.onPost("https://api.github.com/graphql").reply((cfg) => {
+      const req = JSON.parse(cfg.data);
+      return req.query.includes("repositoriesContributedTo")
+        ? [200, contributed_to_resource_limit_error]
+        : graphqlResponseFor(cfg);
+    });
+
+    await expect(fetchStats("anuraghazra")).resolves.toMatchObject({
+      contributedTo: null,
+    });
+  });
+
+  it("should keep non-resource contributedTo errors fatal", async () => {
+    mock.reset();
+    mock.onPost("https://api.github.com/graphql").reply((cfg) => {
+      const req = JSON.parse(cfg.data);
+      return req.query.includes("repositoriesContributedTo")
+        ? [200, contributed_to_graphql_error]
+        : graphqlResponseFor(cfg);
+    });
+
+    await expect(fetchStats("anuraghazra")).rejects.toThrow(
+      "Could not fetch contributed repositories.",
     );
   });
 
@@ -515,6 +610,21 @@ describe("Test fetchStats", () => {
       totalDiscussionsAnswered: 0,
       rank,
     });
+
+    const requests = mock.history.post.map(({ data }) => JSON.parse(data));
+    const requestsWithStartTime = requests.filter(({ variables }) =>
+      Object.hasOwn(variables, "startTime"),
+    );
+    expect(requestsWithStartTime).toHaveLength(1);
+    expect(requestsWithStartTime[0].variables.startTime).toBe(
+      "2003-01-01T00:00:00Z",
+    );
+    expect(requestsWithStartTime[0].query).toContain(
+      "totalCommitContributions",
+    );
+    expect(requestsWithStartTime[0].query).not.toContain(
+      "totalPullRequestReviewContributions",
+    );
   });
 
   it("should return correct data when user don't have any pull requests", async () => {

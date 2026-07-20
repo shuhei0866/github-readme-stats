@@ -38,9 +38,6 @@ const GRAPHQL_REPOS_QUERY = `
   }
 `;
 
-// GitHub's GraphQL API enforces a per-query resource budget that the combined
-// stats query now exceeds, so contributionsCollection/counts, repositories,
-// and repositoriesContributedTo are fetched in separate requests.
 const GRAPHQL_CONTRIBUTED_TO_QUERY = `
   query userInfo($login: String!) {
     user(login: $login) {
@@ -51,15 +48,11 @@ const GRAPHQL_CONTRIBUTED_TO_QUERY = `
   }
 `;
 
-const GRAPHQL_STATS_QUERY = `
-  query userInfo($login: String!, $includeMergedPullRequests: Boolean!, $includeDiscussions: Boolean!, $includeDiscussionsAnswers: Boolean!, $startTime: DateTime = null) {
+const GRAPHQL_COUNTS_QUERY = `
+  query userInfo($login: String!, $includeMergedPullRequests: Boolean!, $includeDiscussions: Boolean!, $includeDiscussionsAnswers: Boolean!) {
     user(login: $login) {
       name
       login
-      contributions: contributionsCollection (from: $startTime) {
-        totalCommitContributions,
-        totalPullRequestReviewContributions
-      }
       pullRequests(first: 1) {
         totalCount
       }
@@ -85,17 +78,75 @@ const GRAPHQL_STATS_QUERY = `
   }
 `;
 
+const GRAPHQL_COMMITS_QUERY = `
+  query userInfo($login: String!, $startTime: DateTime = null) {
+    user(login: $login) {
+      contributions: contributionsCollection(from: $startTime) {
+        totalCommitContributions
+      }
+    }
+  }
+`;
+
+const GRAPHQL_REVIEWS_QUERY = `
+  query userInfo($login: String!) {
+    user(login: $login) {
+      contributions: contributionsCollection {
+        totalPullRequestReviewContributions
+      }
+    }
+  }
+`;
+
 /**
- * Stats fetcher object.
+ * Account and count statistics fetcher.
  *
  * @param {object} variables Fetcher variables.
  * @param {string} token GitHub token.
  * @returns {Promise<import('axios').AxiosResponse>} Axios response.
  */
-const fetcher = (variables, token) => {
+const countsFetcher = (variables, token) => {
   return request(
     {
-      query: GRAPHQL_STATS_QUERY,
+      query: GRAPHQL_COUNTS_QUERY,
+      variables,
+    },
+    {
+      Authorization: `bearer ${token}`,
+    },
+  );
+};
+
+/**
+ * Commit contribution statistics fetcher.
+ *
+ * @param {object} variables Fetcher variables.
+ * @param {string} token GitHub token.
+ * @returns {Promise<import('axios').AxiosResponse>} Axios response.
+ */
+const commitsFetcher = (variables, token) => {
+  return request(
+    {
+      query: GRAPHQL_COMMITS_QUERY,
+      variables,
+    },
+    {
+      Authorization: `bearer ${token}`,
+    },
+  );
+};
+
+/**
+ * Pull-request review contribution statistics fetcher.
+ *
+ * @param {object} variables Fetcher variables.
+ * @param {string} token GitHub token.
+ * @returns {Promise<import('axios').AxiosResponse>} Axios response.
+ */
+const reviewsFetcher = (variables, token) => {
+  return request(
+    {
+      query: GRAPHQL_REVIEWS_QUERY,
       variables,
     },
     {
@@ -162,31 +213,68 @@ const statsFetcher = async ({
   includeDiscussionsAnswers,
   startTime,
 }) => {
-  const [stats, initialReposRes, contributedToRes] = await Promise.all([
-    retryer(fetcher, {
-      login: username,
-      includeMergedPullRequests,
-      includeDiscussions,
-      includeDiscussionsAnswers,
-      startTime,
-    }),
-    retryer(reposFetcher, {
-      login: username,
-      first: 100,
-      after: null,
-    }),
-    retryer(contributedToFetcher, {
-      login: username,
-    }),
-  ]);
+  const [stats, commitsRes, reviewsRes, initialReposRes, contributedToRes] =
+    await Promise.all([
+      retryer(countsFetcher, {
+        login: username,
+        includeMergedPullRequests,
+        includeDiscussions,
+        includeDiscussionsAnswers,
+      }),
+      retryer(commitsFetcher, {
+        login: username,
+        startTime,
+      }),
+      retryer(reviewsFetcher, {
+        login: username,
+      }),
+      retryer(reposFetcher, {
+        login: username,
+        first: 100,
+        after: null,
+      }),
+      retryer(contributedToFetcher, {
+        login: username,
+      }),
+    ]);
   if (stats.data.errors) {
     return stats;
+  }
+  if (commitsRes.data.errors) {
+    return commitsRes;
+  }
+  if (reviewsRes.data.errors) {
+    return reviewsRes;
   }
   if (initialReposRes.data.errors) {
     return initialReposRes;
   }
-  if (contributedToRes.data.errors) {
-    return contributedToRes;
+
+  stats.data.data.user.contributions = {
+    totalCommitContributions:
+      commitsRes.data.data.user.contributions.totalCommitContributions,
+    totalPullRequestReviewContributions:
+      reviewsRes.data.data.user.contributions
+        .totalPullRequestReviewContributions,
+  };
+
+  const contributedToErrors = contributedToRes.data.errors;
+  if (contributedToErrors) {
+    const onlyResourceLimitErrors = contributedToErrors.every(
+      (error) => error.type === "RESOURCE_LIMITS_EXCEEDED",
+    );
+
+    if (!onlyResourceLimitErrors) {
+      return contributedToRes;
+    }
+
+    logger.log(
+      `Unable to fetch repositoriesContributedTo for ${username}: GitHub resource limit exceeded.`,
+    );
+    stats.data.data.user.repositoriesContributedTo = null;
+  } else {
+    stats.data.data.user.repositoriesContributedTo =
+      contributedToRes.data.data.user.repositoriesContributedTo;
   }
 
   let repositories = null;
@@ -222,9 +310,6 @@ const statsFetcher = async ({
     }
   }
   stats.data.data.user.repositories = repositories;
-
-  stats.data.data.user.repositoriesContributedTo =
-    contributedToRes.data.data.user.repositoriesContributedTo;
 
   return stats;
 };
@@ -319,7 +404,7 @@ const fetchStats = async (
     totalStars: 0,
     totalDiscussionsStarted: 0,
     totalDiscussionsAnswered: 0,
-    contributedTo: 0,
+    contributedTo: null,
     rank: { level: "C", percentile: 100 },
   };
 
@@ -379,7 +464,7 @@ const fetchStats = async (
     stats.totalDiscussionsAnswered =
       user.repositoryDiscussionComments.totalCount;
   }
-  stats.contributedTo = user.repositoriesContributedTo.totalCount;
+  stats.contributedTo = user.repositoriesContributedTo?.totalCount ?? null;
 
   // Retrieve stars while filtering out repositories to be hidden.
   const allExcludedRepos = [...exclude_repo, ...excludeRepositories];
